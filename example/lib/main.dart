@@ -9,7 +9,7 @@ library;
 import 'dart:convert';
 
 import 'package:agentic_client/agentic_client.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'catalog.dart';
 
@@ -51,7 +51,7 @@ class _ChatScreenState extends State<_ChatScreen> {
     return Scaffold(
       body: Column(
         children: [
-          // _StateStrip(state: _agentState),
+          _StateStrip(state: _agentState),
           Expanded(
             child: AguiChat(
               baseUrl: _backendUrl,
@@ -61,7 +61,7 @@ class _ChatScreenState extends State<_ChatScreen> {
               hintText: 'Show me some products and tell me about the weather',
               sendButtonLabel: 'Send',
               showAgentEvents: true,
-              // onStateChanged: (s) => setState(() => _agentState = s),
+              onStateChanged: (s) => setState(() => _agentState = s),
             ),
           ),
         ],

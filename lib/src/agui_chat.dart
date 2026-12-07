@@ -1,19 +1,21 @@
-/// A drop-in AG-UI + genui chat experience for Flutter.
+/// A drop-in AG-UI + A2UI chat experience for Flutter.
 ///
 /// Plug `AguiChat` into any Flutter app and it will:
 ///   • talk to an AG-UI-compatible agent backend over HTTP
 ///   • stream assistant text into chat bubbles
 ///   • render generative-UI surfaces (A2UI v0.9 ops) inline in the chat,
-///     using the [Catalog] of widgets you provide
+///     using the [CatalogImplementation] of widgets you provide
 ///
-/// The widget owns the [SurfaceController], the AG-UI transport and the
-/// [Conversation] for its lifetime — no setup beyond passing a `baseUrl`
-/// and a `catalog`. Wrap it in whatever shell (Scaffold / AppBar / theme /
-/// drawer) your app uses.
+/// The widget owns the A2UI [MessageProcessor] and the AG-UI transport for
+/// its lifetime — no setup beyond passing a `baseUrl` and a `catalog`. Wrap
+/// it in whatever shell (Scaffold / AppBar / theme / drawer) your app uses.
 library;
 
-import 'package:flutter/material.dart';
-import 'package:genui/genui.dart';
+import 'dart:async';
+
+import 'package:a2ui_core/a2ui_core.dart';
+import 'package:a2ui_flutter/a2ui_flutter.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'agui_transport.dart';
 
@@ -23,6 +25,8 @@ import 'agui_transport.dart';
 /// `Theme.of(context)` — drop it inside any themed `MaterialApp` and the
 /// bubbles, input field and send button will follow the host theme.
 class AguiChat extends StatefulWidget {
+  /// Creates a chat connected to the AG-UI agent at [baseUrl] that renders
+  /// generative UI with the widgets in [catalog].
   const AguiChat({
     required this.baseUrl,
     required this.catalog,
@@ -41,9 +45,10 @@ class AguiChat extends StatefulWidget {
   /// The chat POSTs each turn to `"$baseUrl/"`.
   final String baseUrl;
 
-  /// The genui [Catalog] of Flutter widgets the agent can render.
-  /// Component names emitted by the agent must match item names in this catalog.
-  final Catalog catalog;
+  /// The A2UI v0.9 catalog of Flutter widgets the agent can render.
+  /// Component names emitted by the agent must match component names in this
+  /// catalog, and the agent's `createSurface.catalogId` must match its `id`.
+  final CatalogImplementation catalog;
 
   /// Optional free-text description of the catalog, shipped to the agent on
   /// every request via the AG-UI `context` field. Use this to teach the
@@ -110,9 +115,9 @@ class _AssistantBubble extends _ChatItem {
 }
 
 class _SurfaceItem extends _ChatItem {
-  const _SurfaceItem(this.surfaceId);
+  const _SurfaceItem(this.surface);
 
-  final String surfaceId;
+  final SurfaceModel<ComponentImplementation> surface;
 }
 
 /// A run of consecutive agent events. Events arrive in batches between
@@ -138,31 +143,44 @@ class _InterruptItem extends _ChatItem {
 // ─── State ──────────────────────────────────────────────────────────────────
 
 class _AguiChatState extends State<AguiChat> {
-  late final SurfaceController _controller;
+  late final MessageProcessor<ComponentImplementation> _processor;
   late final AgUiTransport _transport;
-  late final Conversation _conversation;
+  final List<Subscription> _subscriptions = [];
   final _textController = TextEditingController();
   final _scrollController = ScrollController();
   final List<_ChatItem> _items = [];
-  bool _waiting = false;
+
+  /// Runs in flight. The loader shows while any run (a chat turn, a surface
+  /// action or an interrupt resume) is still streaming.
+  int _runs = 0;
+
+  bool get _waiting => _runs > 0;
 
   @override
   void initState() {
     super.initState();
-    _controller = SurfaceController(catalogs: [widget.catalog]);
+    _processor = MessageProcessor<ComponentImplementation>(
+      catalogs: [widget.catalog],
+      defaultVersion: A2uiProtocolVersion.v0_9,
+      // Agents often split a surface over several updateComponents ops, so
+      // a missing root or a not-yet-sent child is not an error.
+      validationConfig: ValidationConfig.relaxed,
+    );
+    _subscriptions.addAll([
+      _processor.model.onSurfaceCreated.subscribe(_onSurfaceCreated),
+      _processor.model.onSurfaceDeleted.subscribe(_onSurfaceDeleted),
+      // Taps on catalog Buttons (and custom components that dispatch an
+      // action) go back to the agent as `forwarded_props.pending_action`.
+      _processor.model.onAction.subscribe((action) => _run(_transport.sendAction(action))),
+      _processor.model.onError.subscribe(_onRendererError),
+    ]);
     _transport = AgUiTransport(
       baseUrl: widget.baseUrl,
       catalogDescription: widget.catalogDescription,
       uiRenderToolNames: widget.uiRenderToolNames,
     );
-    _conversation = Conversation(controller: _controller, transport: _transport);
-    _conversation.events.listen(_onEvent);
-    // genUI's Conversation tracks waiting state on its `state` notifier (set
-    // to false in a try/finally around transport.sendRequest). Events alone
-    // are not enough — a click that only fires updateDataModel ops emits no
-    // ConversationComponentsUpdated, so listening to events leaves the
-    // loader spinning. The notifier is the authoritative source.
-    _conversation.state.addListener(_onConversationStateChanged);
+    _transport.incomingText.listen(_onText);
+    _transport.incomingMessages.listen(_onA2uiMessage);
     if (widget.showAgentEvents) {
       _transport.agentEvents.listen(_onAgentEvent);
     }
@@ -174,12 +192,53 @@ class _AguiChatState extends State<AguiChat> {
     }
   }
 
-  void _onConversationStateChanged() {
-    final isWaiting = _conversation.state.value.isWaiting;
-    if (isWaiting != _waiting) {
-      setState(() => _waiting = isWaiting);
-      if (!isWaiting) _scrollToEnd();
+  /// Tracks [run] for the loader and shows a failed request as a bubble.
+  void _run(Future<void> run) {
+    setState(() => _runs++);
+    run
+        .catchError((Object error) {
+          if (mounted) setState(() => _items.add(_AssistantBubble('⚠️ $error')));
+        })
+        .whenComplete(() {
+          if (!mounted) return;
+          setState(() => _runs--);
+          _scrollToEnd();
+        });
+    _scrollToEnd();
+  }
+
+  void _onText(String text) {
+    setState(() => _items.add(_AssistantBubble(text)));
+    _scrollToEnd();
+  }
+
+  /// Applies one A2UI message. A malformed op is shown as a bubble and
+  /// skipped — one bad component shouldn't drop the rest of the surface.
+  void _onA2uiMessage(Map<String, dynamic> message) {
+    try {
+      _processor.processMessages(message);
+    } catch (error) {
+      debugPrint('[agui] A2UI processing failed for $message: $error');
+      setState(() => _items.add(_AssistantBubble(describeA2uiFailure(message, error))));
+      if (widget.showAgentEvents) _onAgentEvent('⚠️ A2UI parse error');
+      _scrollToEnd();
     }
+  }
+
+  void _onSurfaceCreated(SurfaceModel<ComponentImplementation> surface) {
+    setState(() => _items.add(_SurfaceItem(surface)));
+    _scrollToEnd();
+  }
+
+  void _onSurfaceDeleted(String surfaceId) {
+    setState(() => _items.removeWhere((i) => i is _SurfaceItem && i.surface.id == surfaceId));
+  }
+
+  /// Runtime errors on a rendered surface (a bad binding or expression).
+  void _onRendererError(A2uiRendererError error) {
+    if (!mounted) return;
+    setState(() => _items.add(_AssistantBubble('⚠️ ${error.code}: ${error.message}')));
+    _scrollToEnd();
   }
 
   void _onAgentEvent(String text) {
@@ -200,30 +259,23 @@ class _AguiChatState extends State<AguiChat> {
     widget.onStateChanged?.call(Map<String, dynamic>.from(_transport.state.value));
   }
 
-  /// A backend `interrupt(...)` paused the graph. The run has ended (the loader
-  /// clears), so drop an approval card into the log and wait for the user.
+  /// A backend `interrupt(...)` paused the graph. The run ends right after,
+  /// so drop an approval card into the log and wait for the user.
   void _onInterrupt(Map<String, dynamic> payload) {
-    setState(() {
-      _waiting = false;
-      _items.add(_InterruptItem(payload));
-    });
+    setState(() => _items.add(_InterruptItem(payload)));
     _scrollToEnd();
   }
 
-  /// User answered an approval card. Send the decision back via the transport's
-  /// resume path (NOT the conversation — this continues the paused graph), and
-  /// manage the loader ourselves since we bypass `Conversation.sendRequest`.
+  /// User answered an approval card. Send the decision back via the
+  /// transport's resume path — this continues the paused graph rather than
+  /// starting a new chat turn.
   void _decide(_InterruptItem item, bool approved) {
     if (item.resolved) return;
     setState(() {
       item.resolved = true;
       item.approved = approved;
-      _waiting = true;
     });
-    _transport.resume({'approved': approved}).whenComplete(() {
-      if (mounted) setState(() => _waiting = false);
-    });
-    _scrollToEnd();
+    _run(_transport.resume({'approved': approved}));
   }
 
   @override
@@ -231,50 +283,22 @@ class _AguiChatState extends State<AguiChat> {
     if (widget.onStateChanged != null) {
       _transport.state.removeListener(_onStateChanged);
     }
-    _conversation.state.removeListener(_onConversationStateChanged);
-    _conversation.dispose();
+    for (final subscription in _subscriptions) {
+      subscription.unsubscribe();
+    }
     _transport.dispose();
-    _controller.dispose();
+    _processor.dispose();
     _textController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  void _onEvent(ConversationEvent event) {
-    setState(() {
-      switch (event) {
-        case ConversationContentReceived(:final text):
-          _items.add(_AssistantBubble(text));
-        case ConversationSurfaceAdded(:final surfaceId):
-          if (!_items.any((i) => i is _SurfaceItem && i.surfaceId == surfaceId)) {
-            _items.add(_SurfaceItem(surfaceId));
-          }
-        case ConversationSurfaceRemoved(:final surfaceId):
-          _items.removeWhere((i) => i is _SurfaceItem && i.surfaceId == surfaceId);
-        case ConversationError(:final error):
-          _items.add(_AssistantBubble('⚠️ $error'));
-        case ConversationWaiting():
-        case ConversationComponentsUpdated():
-          // ConversationWaiting / waiting-cleared transitions are handled
-          // by the conversation state notifier listener — _onEvent doesn't
-          // touch _waiting. ComponentsUpdated requires no state change here:
-          // the on-screen Surface auto-rebuilds via its SurfaceContext.
-          break;
-      }
-    });
-    _scrollToEnd();
-  }
-
   void _send() {
     final text = _textController.text.trim();
     if (text.isEmpty) return;
-    setState(() {
-      _items.add(_UserBubble(text));
-      _waiting = true;
-    });
+    setState(() => _items.add(_UserBubble(text)));
     _textController.clear();
-    _conversation.sendRequest(ChatMessage.user(text));
-    _scrollToEnd();
+    _run(_transport.sendText(text));
   }
 
   void _scrollToEnd() {
@@ -344,7 +368,7 @@ class _AguiChatState extends State<AguiChat> {
               return switch (item) {
                 _UserBubble(:final text) => _Bubble(text: text, fromUser: true),
                 _AssistantBubble(:final text) => _Bubble(text: text, fromUser: false),
-                _SurfaceItem(:final surfaceId) => _SurfaceBubble(surfaceContext: _controller.contextFor(surfaceId)),
+                _SurfaceItem(:final surface) => _SurfaceBubble(key: ObjectKey(surface), surface: surface),
                 _EventGroup() => _EventGroupTile(key: ObjectKey(item), group: item),
                 _InterruptItem() => _InterruptCard(
                   key: ObjectKey(item),
@@ -403,9 +427,9 @@ class _Bubble extends StatelessWidget {
 }
 
 class _SurfaceBubble extends StatelessWidget {
-  const _SurfaceBubble({required this.surfaceContext});
+  const _SurfaceBubble({required this.surface, super.key});
 
-  final SurfaceContext surfaceContext;
+  final SurfaceModel<ComponentImplementation> surface;
 
   @override
   Widget build(BuildContext context) {
@@ -419,7 +443,7 @@ class _SurfaceBubble extends StatelessWidget {
           border: Border.all(color: Theme.of(context).dividerColor),
           borderRadius: BorderRadius.circular(12),
         ),
-        child: Surface(surfaceContext: surfaceContext),
+        child: A2uiSurface(surface: surface),
       ),
     );
   }

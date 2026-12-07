@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Shared warm, food-friendly styling for the ordering widgets
 /// (RestaurantList, RestaurantMenu and the CartSummary checkout).
@@ -87,10 +87,7 @@ class FoodHeader extends StatelessWidget {
               tooltip: 'Back',
               visualDensity: VisualDensity.compact,
             ),
-          if (emoji != null) ...[
-            Text(emoji!, style: const TextStyle(fontSize: 26)),
-            const SizedBox(width: 10),
-          ],
+          if (emoji != null) ...[Text(emoji!, style: const TextStyle(fontSize: 26)), const SizedBox(width: 10)],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

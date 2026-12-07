@@ -1,6 +1,8 @@
-import 'package:flutter/material.dart';
-import 'package:genui/genui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:a2ui_flutter/a2ui_flutter.dart';
 import 'package:json_schema_builder/json_schema_builder.dart';
+
+import 'a2ui_helpers.dart';
 
 import 'food_theme.dart';
 
@@ -15,49 +17,24 @@ final _restaurantListSchema = S.object(
       'Step 1 of the food-ordering flow: a tappable list of restaurants. '
       '`restaurants` is a list of {id, name, cuisine, rating}.',
   properties: {
-    'restaurants': A2uiSchemas.listOrReference(
-      items: S.object(
-        properties: {
-          'id': S.string(),
-          'name': S.string(),
-          'cuisine': S.string(),
-          'rating': S.string(),
-        },
-      ),
+    'restaurants': dynamicList(
+      S.object(properties: {'id': S.string(), 'name': S.string(), 'cuisine': S.string(), 'rating': S.string()}),
     ),
   },
   required: ['restaurants'],
 );
 
-final restaurantListItem = CatalogItem(
+final restaurantListItem = ComponentImplementation(
   name: 'RestaurantList',
-  dataSchema: _restaurantListSchema,
-  widgetBuilder: (ctx) {
-    final data = ctx.data as Map<String, Object?>;
-    return BoundList(
-      dataContext: ctx.dataContext,
-      value: data['restaurants'],
-      builder: (context, restaurants) => _RestaurantListView(
-        restaurants: _coerceRestaurants(restaurants),
-        onSelect: (id) => ctx.dispatchEvent(
-          UserActionEvent(
-            name: 'selectRestaurant',
-            sourceComponentId: ctx.id,
-            context: {'restaurant_id': id},
-          ),
-        ),
-      ),
-    );
-  },
+  schema: _restaurantListSchema,
+  builder: (context, node, props, buildChild) => _RestaurantListView(
+    restaurants: _coerceRestaurants(props.list('restaurants')),
+    onSelect: (id) => dispatchNamedAction(node, 'selectRestaurant', {'restaurant_id': id}),
+  ),
 );
 
 class Restaurant {
-  const Restaurant({
-    required this.id,
-    required this.name,
-    required this.cuisine,
-    required this.rating,
-  });
+  const Restaurant({required this.id, required this.name, required this.cuisine, required this.rating});
 
   final String id;
   final String name;
@@ -91,22 +68,14 @@ class _RestaurantListView extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const FoodHeader(
-            emoji: '🍴',
-            title: 'Pick a restaurant',
-            subtitle: 'Tap to see the menu',
-            step: '1 of 3',
-          ),
+          const FoodHeader(emoji: '🍴', title: 'Pick a restaurant', subtitle: 'Tap to see the menu', step: '1 of 3'),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
             child: Column(
               children: [
                 for (var i = 0; i < restaurants.length; i++) ...[
                   if (i > 0) const SizedBox(height: 10),
-                  _RestaurantRow(
-                    restaurant: restaurants[i],
-                    onTap: () => onSelect(restaurants[i].id),
-                  ),
+                  _RestaurantRow(restaurant: restaurants[i], onTap: () => onSelect(restaurants[i].id)),
                 ],
               ],
             ),
@@ -155,10 +124,7 @@ class _RestaurantRow extends StatelessWidget {
                   ],
                 ),
               ),
-              if (restaurant.rating.isNotEmpty) ...[
-                RatingPill(rating: restaurant.rating),
-                const SizedBox(width: 6),
-              ],
+              if (restaurant.rating.isNotEmpty) ...[RatingPill(rating: restaurant.rating), const SizedBox(width: 6)],
               const Icon(Icons.chevron_right_rounded, color: FoodTheme.inkSoft),
             ],
           ),

@@ -1,26 +1,35 @@
-/// Bridges the AG-UI event stream from our backend into genui's [Transport]
-/// interface. The backend emits standard AG-UI events; A2UI ops travel inside
+/// Bridges the AG-UI event stream from our backend into A2UI messages. The
+/// backend emits standard AG-UI events; A2UI ops travel inside
 /// `TOOL_CALL_RESULT.content` under the `a2ui_operations` envelope (the
 /// CopilotKit convention used by `a2ui.render(...)` on the Python side).
 ///
 /// This adapter:
 ///   • posts each user message to `${baseUrl}/` via AgUiClient
 ///   • forwards completed assistant text bubbles to `incomingText`
-///   • unwraps `a2ui_operations`, parses each op into an `A2uiMessage`, and
-///     pushes them to `incomingMessages` — which genui's SurfaceController
-///     consumes to build/update Surfaces
+///   • unwraps `a2ui_operations`, tags each op as an A2UI v0.9 message, and
+///     pushes them to `incomingMessages` — which an a2ui_core
+///     `MessageProcessor` consumes to build/update surfaces
 library;
 
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:a2ui_core/a2ui_core.dart' show A2uiMessage;
+import 'package:a2ui_core/a2ui_core.dart' show A2uiRendererAction;
 import 'package:ag_ui/ag_ui.dart' as agui;
 import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier, debugPrint;
-import 'package:genai_primitives/genai_primitives.dart' as gp;
-import 'package:genui/genui.dart';
 
-class AgUiTransport implements Transport {
+/// A transport that talks to an AG-UI agent backend over HTTP/SSE.
+///
+/// It sends each user turn (and any surface action) to the agent, streams
+/// the assistant's text back, and turns A2UI operations from the agent into
+/// A2UI v0.9 messages for an a2ui_core `MessageProcessor`. `AguiChat` creates
+/// one for you; use it directly only if you want to compose your own chat UI.
+class AgUiTransport {
+  /// Creates a transport for the AG-UI agent served at [baseUrl].
+  ///
+  /// [catalogDescription] is optional context about your widget catalog that
+  /// is forwarded to the agent. [uiRenderToolNames] lists tool names whose
+  /// call arguments should be treated as A2UI operations.
   AgUiTransport({required this.baseUrl, this.catalogDescription, this.uiRenderToolNames = const {}})
     : _client = agui.AgUiClient(config: agui.AgUiClientConfig(baseUrl: baseUrl));
 
@@ -42,7 +51,7 @@ class AgUiTransport implements Transport {
 
   final agui.AgUiClient _client;
   final _textCtrl = StreamController<String>.broadcast();
-  final _msgCtrl = StreamController<A2uiMessage>.broadcast();
+  final _msgCtrl = StreamController<Map<String, dynamic>>.broadcast();
   final _eventCtrl = StreamController<String>.broadcast();
   final _interruptCtrl = StreamController<Map<String, dynamic>>.broadcast();
 
@@ -82,33 +91,47 @@ class AgUiTransport implements Transport {
   /// so we don't re-emit if a TOOL_CALL_RESULT later arrives for them.
   final Set<String> _consumedToolCallIds = {};
 
-  @override
+  /// Completed assistant text bubbles, plus `⚠️` notices for run errors.
   Stream<String> get incomingText => _textCtrl.stream;
 
-  @override
-  Stream<A2uiMessage> get incomingMessages => _msgCtrl.stream;
+  /// A2UI v0.9 messages (`createSurface`, `updateComponents`,
+  /// `updateDataModel`, `deleteSurface`), each tagged with `version: "v0.9"`
+  /// and ready for `MessageProcessor.processMessages`.
+  Stream<Map<String, dynamic>> get incomingMessages => _msgCtrl.stream;
 
-  @override
-  Future<void> sendRequest(gp.ChatMessage message) async {
-    final userText = message.text;
-    // genUI converts catalog button taps into ChatMessages that carry a
-    // `UiInteractionPart` (mime: vnd.genui.interaction+json) instead of plain
-    // text. We forward those out-of-band via `forwarded_props.pending_action`
-    // — they are not chat messages and should not be appended to `_history`.
-    final pendingAction = _extractPendingAction(message.parts);
+  /// Sends a user's chat message as a new turn.
+  Future<void> sendText(String text) async {
+    if (text.isEmpty) return;
+    _history.add(agui.UserMessage(id: 'msg_${DateTime.now().millisecondsSinceEpoch}', content: text));
+    final input = _buildInput(const {});
+    debugPrint(
+      '[agui] → POST $baseUrl/ thread=$_threadId run=${input.runId} '
+      'history=${_history.length} user="${_trunc(text)}"',
+    );
+    await _consumeRun(input);
+  }
 
-    if (userText.isEmpty && pendingAction == null) return;
+  /// Sends an action the user raised on a rendered surface (a catalog
+  /// `Button` tap, or a custom component's dispatch) as a new turn.
+  ///
+  /// Actions are not chat messages: the action goes out-of-band in
+  /// `forwarded_props.pending_action` and is not appended to the history. The
+  /// backend's pre-LLM node reads it from `state["pending_action"]`.
+  Future<void> sendAction(A2uiRendererAction action) async {
+    final pendingAction = action.toJson();
+    final input = _buildInput({'pending_action': pendingAction});
+    debugPrint(
+      '[agui] → POST $baseUrl/ thread=$_threadId run=${input.runId} '
+      'action=${action.name} source=${action.sourceComponentId}',
+    );
+    _eventCtrl.add('User triggered ${action.name}');
+    await _consumeRun(input);
+  }
 
-    if (userText.isNotEmpty) {
-      _history.add(agui.UserMessage(id: 'msg_${DateTime.now().millisecondsSinceEpoch}', content: userText));
-    }
-
-    final forwardedProps = <String, dynamic>{if (pendingAction != null) 'pending_action': pendingAction};
-
-    final runId = 'run_${DateTime.now().millisecondsSinceEpoch}';
-    final input = agui.SimpleRunAgentInput(
+  agui.SimpleRunAgentInput _buildInput(Map<String, dynamic> forwardedProps) {
+    return agui.SimpleRunAgentInput(
       threadId: _threadId,
-      runId: runId,
+      runId: 'run_${DateTime.now().millisecondsSinceEpoch}',
       messages: List<agui.Message>.from(_history),
       // Round-trip the mirrored state so the agent can resume from it.
       // The backend remains the source of truth; the client never mutates
@@ -118,22 +141,6 @@ class AgUiTransport implements Transport {
       context: _buildContext(),
       forwardedProps: forwardedProps,
     );
-
-    if (pendingAction != null) {
-      debugPrint(
-        '[agui] → POST $baseUrl/ thread=$_threadId run=$runId '
-        'action=${pendingAction['name']} '
-        'source=${pendingAction['sourceComponentId']}',
-      );
-      _eventCtrl.add('User triggered ${pendingAction['name']}');
-    } else {
-      debugPrint(
-        '[agui] → POST $baseUrl/ thread=$_threadId run=$runId '
-        'history=${_history.length} user="${_trunc(userText)}"',
-      );
-    }
-
-    await _consumeRun(input);
   }
 
   /// Resumes a paused graph after a human-in-the-loop [interrupts] event.
@@ -148,19 +155,10 @@ class AgUiTransport implements Transport {
   /// [decision] is typically `{'approved': true}` / `{'approved': false}`, but
   /// any JSON-encodable value is forwarded verbatim.
   Future<void> resume(Object decision) async {
-    final runId = 'run_${DateTime.now().millisecondsSinceEpoch}';
-    final input = agui.SimpleRunAgentInput(
-      threadId: _threadId,
-      runId: runId,
-      messages: List<agui.Message>.from(_history),
-      state: Map<String, dynamic>.from(_state.value),
-      tools: const [],
-      context: _buildContext(),
-      forwardedProps: {
-        'command': {'resume': decision},
-      },
-    );
-    debugPrint('[agui] → POST $baseUrl/ thread=$_threadId run=$runId resume=$decision');
+    final input = _buildInput({
+      'command': {'resume': decision},
+    });
+    debugPrint('[agui] → POST $baseUrl/ thread=$_threadId run=${input.runId} resume=$decision');
     _eventCtrl.add('Resuming…');
     await _consumeRun(input);
   }
@@ -348,19 +346,10 @@ class AgUiTransport implements Transport {
   void _emitSingleOp(Map<String, dynamic> op, {required String source}) {
     debugPrint('[agui]   op[$source] ${_opKind(op)} ${_opSummary(op)}');
     // A2UI v0.9 ops are tagged with `version: "v0.9"` at the top level.
-    final tagged = {'version': 'v0.9', ...op};
-    try {
-      _msgCtrl.add(A2uiMessage.fromJson(tagged));
-      _eventCtrl.add(_friendlyOpLabel(op));
-    } catch (err, st) {
-      // Surface validation errors as a chat bubble so they're visible.
-      // Continue with the rest of the ops — one malformed component
-      // shouldn't drop the whole surface.
-      final hint = _diagnoseBadOp(op);
-      _textCtrl.add('⚠️ A2UI parse error: $err${hint == null ? "" : "\n$hint"}');
-      _eventCtrl.add('⚠️ A2UI parse error');
-      debugPrint('[agui] A2UI parse failed for op $op\n$st');
-    }
+    // Validation happens in the consumer's MessageProcessor, which reports
+    // failures (see [describeA2uiFailure]).
+    _msgCtrl.add({'version': 'v0.9', ...op});
+    _eventCtrl.add(_friendlyOpLabel(op));
   }
 
   String _friendlyOpLabel(Map<String, dynamic> op) {
@@ -597,65 +586,6 @@ class AgUiTransport implements Transport {
       m.containsKey('deleteSurface') ||
       m.containsKey('updateDataModel');
 
-  /// Pulls the latest A2UI `action` payload from any [UiInteractionPart]s in
-  /// [parts] (created by genUI's `SurfaceController.handleUiEvent` when the
-  /// user interacts with a rendered surface).
-  ///
-  /// Returns `null` if no interaction parts are present. When multiple
-  /// interactions arrive in a single message (rare), the last one wins —
-  /// `SurfaceController` ships one per event, so this only matters if a
-  /// consumer manually merges messages.
-  Map<String, dynamic>? _extractPendingAction(List<gp.StandardPart> parts) {
-    final interactions = parts.uiInteractionParts;
-    if (interactions.isEmpty) return null;
-
-    Map<String, dynamic>? latest;
-    for (final part in interactions) {
-      try {
-        final decoded = jsonDecode(part.interaction);
-        if (decoded is Map<String, dynamic>) {
-          // genUI wraps the action under `{version: 'v0.9', action: {...}}`.
-          // Unwrap so the backend sees a flat action object.
-          final action = decoded['action'];
-          if (action is Map<String, dynamic>) {
-            latest = action;
-          } else if (decoded.containsKey('name')) {
-            // Tolerate already-unwrapped payloads.
-            latest = decoded;
-          }
-        }
-      } catch (err) {
-        debugPrint('[agui] failed to parse UiInteractionPart: $err');
-      }
-    }
-    return latest;
-  }
-
-  /// Best-effort hint about why an op was rejected. The agent's most common
-  /// mistakes: uses `type` instead of `component`, wraps properties in `props`,
-  /// or invents snake_case component names.
-  String? _diagnoseBadOp(Map<String, dynamic> op) {
-    final body = op['updateComponents'];
-    if (body is! Map) return null;
-    final components = body['components'];
-    if (components is! List) return null;
-    final issues = <String>{};
-    for (final c in components) {
-      if (c is! Map) continue;
-      if (c.containsKey('type') && !c.containsKey('component')) {
-        issues.add('uses "type" — must be "component"');
-      }
-      if (c.containsKey('props')) {
-        issues.add('wraps properties under "props" — must be flat');
-      }
-      final name = (c['component'] ?? c['type']) as Object?;
-      if (name is String && name.contains('_')) {
-        issues.add('snake_case name "$name" — must be PascalCase');
-      }
-    }
-    return issues.isEmpty ? null : 'hint: ${issues.join("; ")}';
-  }
-
   /// Builds the AG-UI `context` array shipped on each request.
   ///
   /// `LangGraphAGUIAgent.langgraph_default_merge_state` on the backend reads
@@ -667,7 +597,7 @@ class AgUiTransport implements Transport {
     return [agui.Context(description: 'Available A2UI components on this Flutter client.', value: catalogDescription!)];
   }
 
-  @override
+  /// Closes the streams and the HTTP client.
   void dispose() {
     _textCtrl.close();
     _msgCtrl.close();
@@ -676,4 +606,36 @@ class AgUiTransport implements Transport {
     _state.dispose();
     _client.close();
   }
+}
+
+/// Formats an [error] thrown while processing the A2UI [op] for a chat bubble,
+/// with a hint when the op shows one of the agent's common mistakes.
+String describeA2uiFailure(Map<String, dynamic> op, Object error) {
+  final hint = _diagnoseBadOp(op);
+  return '⚠️ A2UI parse error: $error${hint == null ? "" : "\n$hint"}';
+}
+
+/// Best-effort hint about why an op was rejected. The agent's most common
+/// mistakes: uses `type` instead of `component`, wraps properties in `props`,
+/// or invents snake_case component names.
+String? _diagnoseBadOp(Map<String, dynamic> op) {
+  final body = op['updateComponents'];
+  if (body is! Map) return null;
+  final components = body['components'];
+  if (components is! List) return null;
+  final issues = <String>{};
+  for (final c in components) {
+    if (c is! Map) continue;
+    if (c.containsKey('type') && !c.containsKey('component')) {
+      issues.add('uses "type" — must be "component"');
+    }
+    if (c.containsKey('props')) {
+      issues.add('wraps properties under "props" — must be flat');
+    }
+    final name = (c['component'] ?? c['type']) as Object?;
+    if (name is String && name.contains('_')) {
+      issues.add('snake_case name "$name" — must be PascalCase');
+    }
+  }
+  return issues.isEmpty ? null : 'hint: ${issues.join("; ")}';
 }

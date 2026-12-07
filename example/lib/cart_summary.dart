@@ -1,6 +1,9 @@
-import 'package:flutter/material.dart';
-import 'package:genui/genui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:a2ui_core/a2ui_core.dart';
+import 'package:a2ui_flutter/a2ui_flutter.dart';
 import 'package:json_schema_builder/json_schema_builder.dart';
+
+import 'a2ui_helpers.dart';
 
 import 'cart_selector.dart' show CartItem;
 import 'food_theme.dart';
@@ -20,62 +23,28 @@ final _cartSummarySchema = S.object(
       '`status` is "pending" or "paid"; `payAction` is the action name the '
       'Pay button fires (defaults to "cartPay").',
   properties: {
-    'items': A2uiSchemas.listOrReference(
-      items: S.object(
-        properties: {
-          'id': S.string(),
-          'name': S.string(),
-          'price': S.number(),
-          'qty': S.integer(),
-        },
-      ),
+    'items': dynamicList(
+      S.object(properties: {'id': S.string(), 'name': S.string(), 'price': S.number(), 'qty': S.integer()}),
     ),
-    'total': A2uiSchemas.stringReference(),
-    'status': A2uiSchemas.stringReference(),
-    'payAction': A2uiSchemas.stringReference(),
+    'total': CommonSchemas.dynamicString,
+    'status': CommonSchemas.dynamicString,
+    'payAction': CommonSchemas.dynamicString,
   },
   required: ['items', 'total'],
 );
 
-final cartSummaryItem = CatalogItem(
+final cartSummaryItem = ComponentImplementation(
   name: 'CartSummary',
-  dataSchema: _cartSummarySchema,
-  widgetBuilder: (ctx) {
-    final data = ctx.data as Map<String, Object?>;
-    return BoundList(
-      dataContext: ctx.dataContext,
-      value: data['items'],
-      builder: (context, items) {
-        return BoundString(
-          dataContext: ctx.dataContext,
-          value: data['total'],
-          builder: (context, total) {
-            return BoundString(
-              dataContext: ctx.dataContext,
-              value: data['status'],
-              builder: (context, status) {
-                return BoundString(
-                  dataContext: ctx.dataContext,
-                  value: data['payAction'],
-                  builder: (context, payAction) => _CartSummaryView(
-                    items: _coerceItems(items),
-                    total: total ?? r'$0.00',
-                    paid: status == 'paid',
-                    // Defaults to the simple-cart action; the food flow sets
-                    // this to "payOrder" so Pay routes to its own backend tool.
-                    onPay: () => ctx.dispatchEvent(
-                      UserActionEvent(
-                        name: (payAction == null || payAction.isEmpty) ? 'cartPay' : payAction,
-                        sourceComponentId: ctx.id,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            );
-          },
-        );
-      },
+  schema: _cartSummarySchema,
+  builder: (context, node, props, buildChild) {
+    final payAction = props.string('payAction');
+    return _CartSummaryView(
+      items: _coerceItems(props.list('items')),
+      total: props.string('total') ?? r'$0.00',
+      paid: props.string('status') == 'paid',
+      // Defaults to the simple-cart action; the food flow sets this to
+      // "payOrder" so Pay routes to its own backend tool.
+      onPay: () => dispatchNamedAction(node, (payAction == null || payAction.isEmpty) ? 'cartPay' : payAction),
     );
   },
 );
@@ -95,12 +64,7 @@ List<CartItem> _coerceItems(List<Object?>? raw) {
 }
 
 class _CartSummaryView extends StatelessWidget {
-  const _CartSummaryView({
-    required this.items,
-    required this.total,
-    required this.paid,
-    required this.onPay,
-  });
+  const _CartSummaryView({required this.items, required this.total, required this.paid, required this.onPay});
 
   final List<CartItem> items;
   final String total;
@@ -136,21 +100,18 @@ class _CartSummaryView extends StatelessWidget {
                         const SizedBox(width: 10),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: FoodTheme.avatarBg,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
+                          decoration: BoxDecoration(color: FoodTheme.avatarBg, borderRadius: BorderRadius.circular(8)),
                           child: Text(
                             '${item.qty}×',
-                            style: textTheme.labelMedium?.copyWith(color: FoodTheme.brandDeep, fontWeight: FontWeight.w800),
+                            style: textTheme.labelMedium?.copyWith(
+                              color: FoodTheme.brandDeep,
+                              fontWeight: FontWeight.w800,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: Text(
-                            item.name,
-                            style: textTheme.bodyLarge?.copyWith(color: FoodTheme.ink),
-                          ),
+                          child: Text(item.name, style: textTheme.bodyLarge?.copyWith(color: FoodTheme.ink)),
                         ),
                         Text(
                           item.lineTotalLabel,
@@ -198,12 +159,7 @@ class _CartSummaryView extends StatelessWidget {
                       ],
                     ),
                   )
-                : GradientButton(
-                    label: 'Pay $total',
-                    icon: Icons.lock_rounded,
-                    onPressed: onPay,
-                    expand: true,
-                  ),
+                : GradientButton(label: 'Pay $total', icon: Icons.lock_rounded, onPressed: onPay, expand: true),
           ),
         ],
       ),
