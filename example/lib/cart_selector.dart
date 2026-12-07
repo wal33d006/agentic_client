@@ -1,6 +1,9 @@
-import 'package:flutter/material.dart';
-import 'package:genui/genui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:a2ui_core/a2ui_core.dart';
+import 'package:a2ui_flutter/a2ui_flutter.dart';
 import 'package:json_schema_builder/json_schema_builder.dart';
+
+import 'a2ui_helpers.dart';
 
 /// Step 1 of the two-step cart flow.
 ///
@@ -17,51 +20,23 @@ final _cartSelectorSchema = S.object(
       'Proceed-to-Checkout button. `items` is a list of '
       '{id, name, price, selected}.',
   properties: {
-    'items': A2uiSchemas.listOrReference(
-      items: S.object(
-        properties: {
-          'id': S.string(),
-          'name': S.string(),
-          'price': S.number(),
-          'selected': S.boolean(),
-        },
-      ),
+    'items': dynamicList(
+      S.object(properties: {'id': S.string(), 'name': S.string(), 'price': S.number(), 'selected': S.boolean()}),
     ),
-    'total': A2uiSchemas.stringReference(),
+    'total': CommonSchemas.dynamicString,
   },
   required: ['items'],
 );
 
-final cartSelectorItem = CatalogItem(
+final cartSelectorItem = ComponentImplementation(
   name: 'CartSelector',
-  dataSchema: _cartSelectorSchema,
-  widgetBuilder: (ctx) {
-    final data = ctx.data as Map<String, Object?>;
-    return BoundList(
-      dataContext: ctx.dataContext,
-      value: data['items'],
-      builder: (context, items) {
-        return BoundString(
-          dataContext: ctx.dataContext,
-          value: data['total'],
-          builder: (context, total) => _CartSelectorView(
-            items: _coerceItems(items),
-            total: total ?? r'$0.00',
-            onToggle: (id) => ctx.dispatchEvent(
-              UserActionEvent(
-                name: 'toggleCartItem',
-                sourceComponentId: ctx.id,
-                context: {'item_id': id},
-              ),
-            ),
-            onCheckout: () => ctx.dispatchEvent(
-              UserActionEvent(name: 'cartCheckout', sourceComponentId: ctx.id),
-            ),
-          ),
-        );
-      },
-    );
-  },
+  schema: _cartSelectorSchema,
+  builder: (context, node, props, buildChild) => _CartSelectorView(
+    items: _coerceItems(props.list('items')),
+    total: props.string('total') ?? r'$0.00',
+    onToggle: (id) => dispatchNamedAction(node, 'toggleCartItem', {'item_id': id}),
+    onCheckout: () => dispatchNamedAction(node, 'cartCheckout'),
+  ),
 );
 
 /// Normalises the loosely-typed data-model list into typed cart rows.
@@ -80,13 +55,7 @@ List<CartItem> _coerceItems(List<Object?>? raw) {
 
 /// A single purchasable row shared across the cart and food-ordering flows.
 class CartItem {
-  const CartItem({
-    required this.id,
-    required this.name,
-    required this.price,
-    this.selected = false,
-    this.qty = 1,
-  });
+  const CartItem({required this.id, required this.name, required this.price, this.selected = false, this.qty = 1});
 
   final String id;
   final String name;
@@ -102,12 +71,7 @@ class CartItem {
 }
 
 class _CartSelectorView extends StatelessWidget {
-  const _CartSelectorView({
-    required this.items,
-    required this.total,
-    required this.onToggle,
-    required this.onCheckout,
-  });
+  const _CartSelectorView({required this.items, required this.total, required this.onToggle, required this.onCheckout});
 
   final List<CartItem> items;
   final String total;
@@ -151,13 +115,8 @@ class _CartSelectorView extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                 child: Row(
                   children: [
-                    Checkbox(
-                      value: item.selected,
-                      onChanged: (_) => onToggle(item.id),
-                    ),
-                    Expanded(
-                      child: Text(item.name, style: theme.textTheme.bodyLarge),
-                    ),
+                    Checkbox(value: item.selected, onChanged: (_) => onToggle(item.id)),
+                    Expanded(child: Text(item.name, style: theme.textTheme.bodyLarge)),
                     Text(item.priceLabel, style: theme.textTheme.bodyMedium),
                   ],
                 ),
@@ -172,10 +131,7 @@ class _CartSelectorView extends StatelessWidget {
                 const SizedBox(width: 8),
                 Text(
                   total,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: scheme.primary,
-                  ),
+                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700, color: scheme.primary),
                 ),
                 const Spacer(),
                 FilledButton(

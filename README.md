@@ -2,16 +2,16 @@
 
 A drop-in Flutter chat widget for [AG-UI](https://docs.ag-ui.com)-compatible
 agent backends that renders the agent's generative-UI surfaces ([A2UI v0.9](https://a2ui.org))
-inline using a [genui](https://pub.dev/packages/genui) catalog of your own
-Flutter widgets.
+inline using an [a2ui_flutter](https://pub.dev/packages/a2ui_flutter) catalog
+of your own Flutter widgets.
 
 ![agentic_client example gif](assets/food_ordering.gif)
 
 ## Features
 
-- **One widget, full chat surface**: `AguiChat` owns the transport, the
-  [`SurfaceController`][SurfaceController], and the conversation log; just give
-  it a `baseUrl` and a `Catalog`.
+- **One widget, full chat surface**: `AguiChat` owns the transport, the A2UI
+  [`MessageProcessor`][MessageProcessor], and the conversation log; just give
+  it a `baseUrl` and a `CatalogImplementation`.
 - **Streamed assistant text** rendered as chat bubbles with a thinking
   indicator while a turn is in flight.
 - **Generative UI inline** via two configurable ingest paths:
@@ -29,8 +29,8 @@ Flutter widgets.
   is round-tripped back as `SimpleRunAgentInput.state` so stateless agents
   can resume across runs. Wire `onStateChanged` to observe changes or
   render debug UIs over them.
-- **UI interaction round-trip**: catalog buttons (and any other
-  `UserActionEvent`-firing widgets) become an out-of-band action signal.
+- **UI interaction round-trip**: catalog buttons (and any custom component
+  that dispatches an action) become an out-of-band action signal.
   The transport packs the action into `forwarded_props.pending_action` so
   your agent can handle it via a pre-LLM node or middleware without
   treating the click as a chat message.
@@ -42,13 +42,13 @@ Flutter widgets.
   card and resumes the paused run with the user's Approve / Reject decision —
   no extra configuration required.
 
-[SurfaceController]: https://pub.dev/documentation/genui/latest/genui/SurfaceController-class.html
+[MessageProcessor]: https://pub.dev/documentation/a2ui_core/latest/a2ui_core/MessageProcessor-class.html
 
 ## Getting started
 
 Prerequisites:
 
-- Flutter `>=3.35.7` (Dart SDK `^3.12.2`).
+- Flutter `>=3.47.0` (Dart SDK `^3.13.0`).
 - An AG-UI-compatible agent endpoint reachable over HTTP. The widget POSTs each
   turn to `"$baseUrl/"`.
 - A2UI ops from the agent must travel inside `TOOL_CALL_RESULT.content` under
@@ -58,19 +58,32 @@ Add the package to your app's `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  agentic_client: ^0.0.1
-  genui: ^0.9.2
+  agentic_client: ^2.0.0
+  a2ui_flutter: ^0.6.0
+```
+
+`AguiChat` is built with [`material_ui`](https://pub.dev/packages/material_ui),
+Flutter's Material library outside the SDK, so it must sit under a
+`material_ui` `MaterialApp` and reads its theme from there. An app that still
+imports `package:flutter/material.dart` can migrate with:
+
+```sh
+dart fix --apply --code=migrate_design_widgets
 ```
 
 ## Usage
 
-Build a [`Catalog`][Catalog] of the widgets your agent is allowed to render,
-then drop `AguiChat` into any `Scaffold`:
+Build a [`CatalogImplementation`][Catalog] of the widgets your agent is
+allowed to render, then drop `AguiChat` into any `Scaffold`. A v0.9 surface
+draws on exactly one catalog, so put the basic components your agent uses in
+the same catalog as your own, and have the agent name its `id` as the
+`catalogId` of each `createSurface`:
 
 ```dart
+import 'package:a2ui_flutter/a2ui_flutter.dart';
+import 'package:a2ui_flutter/v0_9/basic_catalog.dart' as v0_9;
 import 'package:agentic_client/agentic_client.dart';
-import 'package:flutter/material.dart';
-import 'package:genui/genui.dart';
+import 'package:material_ui/material_ui.dart';
 
 class ChatScreen extends StatelessWidget {
   const ChatScreen({super.key});
@@ -81,14 +94,16 @@ class ChatScreen extends StatelessWidget {
       appBar: AppBar(title: const Text('Chat')),
       body: AguiChat(
         baseUrl: 'http://localhost:8123',
-        catalog: Catalog(
-          [
-            BasicCatalogItems.text,
-            BasicCatalogItems.column,
-            BasicCatalogItems.row,
-            // …plus your own CatalogItems
+        catalog: CatalogImplementation(
+          id: 'my-app.catalog',
+          components: [
+            v0_9.BasicComponents.text,
+            v0_9.BasicComponents.column,
+            v0_9.BasicComponents.row,
+            v0_9.BasicComponents.button,
+            // …plus your own ComponentImplementations
           ],
-          catalogId: 'my-app.catalog',
+          functions: BasicCatalog.v0_9().functions.values.toList(),
         ),
         catalogDescription: '... optional A2UI prompt context ...',
         hintText: 'Ask me anything…',
@@ -125,8 +140,8 @@ via `STATE_SNAPSHOT` / `STATE_DELTA` (RFC 6902 JSON Patch) and echoes the
 mirror back as `SimpleRunAgentInput.state` on every turn. The mirror is
 read-only on the client; the backend owns all writes.
 
-When a user taps an A2UI `Button` (or any widget that fires a
-`UserActionEvent`), the transport packs the action into
+When a user taps an A2UI `Button` (or any custom component that dispatches
+an action), the transport packs the action into
 `forwarded_props.pending_action` instead of treating it as a chat message.
 A backend pre-LLM hook can read `state["pending_action"]`, mutate state,
 and either short-circuit the graph (silent) or inject a synthetic
@@ -176,8 +191,38 @@ checkpointer (e.g. LangGraph's `MemorySaver`) so the run can be resumed; an
 in-process checkpointer is fine for a single server, but use a persistent one
 to survive restarts or span multiple workers.
 
+### Custom components
+
+A custom component is a `ComponentImplementation`: a schema for its props and
+a builder. Declare props the agent may bind to the data model with
+`CommonSchemas` (v0.9), and read them through `props`, which resolves literals
+and `{"path": "/..."}` bindings alike:
+
+```dart
+final stat = ComponentImplementation(
+  name: 'Stat',
+  schema: S.object(
+    properties: {'label': CommonSchemas.dynamicString, 'value': CommonSchemas.dynamicString},
+    required: ['label', 'value'],
+  ),
+  builder: (context, node, props, buildChild) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [Text(props.string('value') ?? ''), Text(props.string('label') ?? '')],
+  ),
+);
+```
+
+A component can send an action of its own to the agent, which arrives in
+`forwarded_props.pending_action` like a `Button` tap:
+
+```dart
+node.context?.dispatchAction({
+  'event': {'name': 'selectRestaurant', 'context': {'restaurant_id': id}},
+});
+```
+
 A complete runnable app, including custom `ProductCard`, `WeatherTile` and
-`Stat` catalog items, lives in [`/example`](example/). Run it against any
+`Stat` components, lives in [`/example`](example/). Run it against any
 AG-UI agent with:
 
 ```sh
@@ -185,10 +230,12 @@ cd example
 flutter run --dart-define=AGENT_URL=http://localhost:8123
 ```
 
-[Catalog]: https://pub.dev/documentation/genui/latest/genui/Catalog-class.html
+[Catalog]: https://pub.dev/documentation/a2ui_core/latest/a2ui_core/Catalog-class.html
 
 ## Additional information
 
 - Built on top of [`ag_ui`](https://pub.dev/packages/ag_ui) for transport and
-  [`genui`](https://pub.dev/packages/genui) for A2UI surface rendering.
+  [`a2ui_core`](https://pub.dev/packages/a2ui_core) /
+  [`a2ui_flutter`](https://pub.dev/packages/a2ui_flutter) for A2UI surface
+  rendering.
 - Issues and contributions are welcome on the repository.

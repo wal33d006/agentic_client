@@ -1,6 +1,9 @@
-import 'package:flutter/material.dart';
-import 'package:genui/genui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:a2ui_core/a2ui_core.dart';
+import 'package:a2ui_flutter/a2ui_flutter.dart';
 import 'package:json_schema_builder/json_schema_builder.dart';
+
+import 'a2ui_helpers.dart';
 
 import 'food_theme.dart';
 
@@ -19,86 +22,33 @@ final _restaurantMenuSchema = S.object(
       'of {id, name, price, qty} (qty = amount in cart); `cartCount` and '
       '`cartTotal` summarise the cart.',
   properties: {
-    'restaurantName': A2uiSchemas.stringReference(),
-    'items': A2uiSchemas.listOrReference(
-      items: S.object(
-        properties: {
-          'id': S.string(),
-          'name': S.string(),
-          'price': S.number(),
-          'qty': S.integer(),
-        },
-      ),
+    'restaurantName': CommonSchemas.dynamicString,
+    'items': dynamicList(
+      S.object(properties: {'id': S.string(), 'name': S.string(), 'price': S.number(), 'qty': S.integer()}),
     ),
-    'cartCount': A2uiSchemas.stringReference(),
-    'cartTotal': A2uiSchemas.stringReference(),
+    'cartCount': CommonSchemas.dynamicString,
+    'cartTotal': CommonSchemas.dynamicString,
   },
   required: ['items'],
 );
 
-final restaurantMenuItem = CatalogItem(
+final restaurantMenuItem = ComponentImplementation(
   name: 'RestaurantMenu',
-  dataSchema: _restaurantMenuSchema,
-  widgetBuilder: (ctx) {
-    final data = ctx.data as Map<String, Object?>;
-    return BoundString(
-      dataContext: ctx.dataContext,
-      value: data['restaurantName'],
-      builder: (context, restaurantName) {
-        return BoundList(
-          dataContext: ctx.dataContext,
-          value: data['items'],
-          builder: (context, items) {
-            return BoundString(
-              dataContext: ctx.dataContext,
-              value: data['cartCount'],
-              builder: (context, cartCount) {
-                return BoundString(
-                  dataContext: ctx.dataContext,
-                  value: data['cartTotal'],
-                  builder: (context, cartTotal) => _RestaurantMenuView(
-                    restaurantName: restaurantName ?? 'Menu',
-                    items: _coerceItems(items),
-                    cartCount: int.tryParse(cartCount ?? '0') ?? 0,
-                    cartTotal: cartTotal ?? r'$0.00',
-                    onAdd: (id) => ctx.dispatchEvent(
-                      UserActionEvent(
-                        name: 'addToCart',
-                        sourceComponentId: ctx.id,
-                        context: {'item_id': id},
-                      ),
-                    ),
-                    onRemove: (id) => ctx.dispatchEvent(
-                      UserActionEvent(
-                        name: 'removeFromCart',
-                        sourceComponentId: ctx.id,
-                        context: {'item_id': id},
-                      ),
-                    ),
-                    onBack: () => ctx.dispatchEvent(
-                      UserActionEvent(name: 'listRestaurants', sourceComponentId: ctx.id),
-                    ),
-                    onCheckout: () => ctx.dispatchEvent(
-                      UserActionEvent(name: 'viewCheckout', sourceComponentId: ctx.id),
-                    ),
-                  ),
-                );
-              },
-            );
-          },
-        );
-      },
-    );
-  },
+  schema: _restaurantMenuSchema,
+  builder: (context, node, props, buildChild) => _RestaurantMenuView(
+    restaurantName: props.string('restaurantName') ?? 'Menu',
+    items: _coerceItems(props.list('items')),
+    cartCount: int.tryParse(props.string('cartCount') ?? '0') ?? 0,
+    cartTotal: props.string('cartTotal') ?? r'$0.00',
+    onAdd: (id) => dispatchNamedAction(node, 'addToCart', {'item_id': id}),
+    onRemove: (id) => dispatchNamedAction(node, 'removeFromCart', {'item_id': id}),
+    onBack: () => dispatchNamedAction(node, 'listRestaurants'),
+    onCheckout: () => dispatchNamedAction(node, 'viewCheckout'),
+  ),
 );
 
 class MenuItem {
-  const MenuItem({
-    required this.id,
-    required this.name,
-    required this.price,
-    required this.qty,
-  });
+  const MenuItem({required this.id, required this.name, required this.price, required this.qty});
 
   final String id;
   final String name;
@@ -163,13 +113,8 @@ class _RestaurantMenuView extends StatelessWidget {
             child: Column(
               children: [
                 for (var i = 0; i < items.length; i++) ...[
-                  if (i > 0)
-                    const Divider(height: 1, indent: 16, endIndent: 16, color: FoodTheme.hairline),
-                  _MenuRow(
-                    item: items[i],
-                    onAdd: () => onAdd(items[i].id),
-                    onRemove: () => onRemove(items[i].id),
-                  ),
+                  if (i > 0) const Divider(height: 1, indent: 16, endIndent: 16, color: FoodTheme.hairline),
+                  _MenuRow(item: items[i], onAdd: () => onAdd(items[i].id), onRemove: () => onRemove(items[i].id)),
                 ],
               ],
             ),
@@ -279,7 +224,10 @@ class _QtyControl extends StatelessWidget {
               children: [
                 Icon(Icons.add_rounded, size: 16, color: FoodTheme.brandDeep),
                 SizedBox(width: 4),
-                Text('Add', style: TextStyle(color: FoodTheme.brandDeep, fontWeight: FontWeight.w700)),
+                Text(
+                  'Add',
+                  style: TextStyle(color: FoodTheme.brandDeep, fontWeight: FontWeight.w700),
+                ),
               ],
             ),
           ),

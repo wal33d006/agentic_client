@@ -1,45 +1,29 @@
-import 'package:flutter/material.dart';
-import 'package:genui/genui.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:a2ui_core/a2ui_core.dart';
+import 'package:a2ui_flutter/a2ui_flutter.dart';
 import 'package:json_schema_builder/json_schema_builder.dart';
+
+import 'a2ui_helpers.dart';
 
 /// Schema = the prop sockets this widget reads. Nothing more.
 /// Adding more fields on the backend is a no-op here until you decide
 /// to render them.
-final _counterSchema = S.object(
-  properties: {'count': A2uiSchemas.stringReference()},
-  required: ['count'],
-);
+final _counterSchema = S.object(properties: {'count': CommonSchemas.dynamicString}, required: ['count']);
 
-final counterItem = CatalogItem(
+final counterItem = ComponentImplementation(
   name: 'MyCounter',
-  dataSchema: _counterSchema,
-  widgetBuilder: (ctx) {
-    final data = ctx.data as Map<String, Object?>;
-    return BoundString(
-      dataContext: ctx.dataContext,
-      value: data['count'],
-      builder: (context, count) => _CounterTile(
-        count: count ?? '0',
-        // Taps fire `UserActionEvent`s that genUI's SurfaceController converts
-        // into ChatMessages with a UiInteractionPart, which the transport
-        // packs into `forwarded_props.pending_action` for the backend.
-        onIncrement: () => ctx.dispatchEvent(
-          UserActionEvent(name: 'increment', sourceComponentId: ctx.id),
-        ),
-        onDecrement: () => ctx.dispatchEvent(
-          UserActionEvent(name: 'decrement', sourceComponentId: ctx.id),
-        ),
-      ),
-    );
-  },
+  schema: _counterSchema,
+  builder: (context, node, props, buildChild) => _CounterTile(
+    count: props.string('count') ?? '0',
+    // Taps dispatch named actions that AguiChat packs into
+    // `forwarded_props.pending_action` for the backend.
+    onIncrement: () => dispatchNamedAction(node, 'increment'),
+    onDecrement: () => dispatchNamedAction(node, 'decrement'),
+  ),
 );
 
 class _CounterTile extends StatelessWidget {
-  const _CounterTile({
-    required this.count,
-    required this.onIncrement,
-    required this.onDecrement,
-  });
+  const _CounterTile({required this.count, required this.onIncrement, required this.onDecrement});
 
   final String count;
   final VoidCallback onIncrement;
@@ -68,10 +52,7 @@ class _CounterTile extends StatelessWidget {
               child: Text(
                 count,
                 textAlign: TextAlign.center,
-                style: theme.textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
-                  color: scheme.onSurface,
-                ),
+                style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
               ),
             ),
           ),
